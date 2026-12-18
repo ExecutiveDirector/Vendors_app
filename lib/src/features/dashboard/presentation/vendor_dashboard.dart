@@ -1,13 +1,14 @@
 // lib/src/features/dashboard/presentation/vendor_dashboard.dart
 //
-// Redesigned with:
-//  • Material 3 design language
-//  • Greeting + hero header with gradient
-//  • Premium 2×2 KPI cards
-//  • Horizontal quick-action chips
-//  • Modern order cards
-//  • Shimmer skeleton loader
-//  • Cleaner spacing system
+// Vendor home, rebuilt as a "command center":
+//  1. Performance hero   - revenue / orders for Today, 7 days or Month, plus a 7-day sparkline
+//  2. Needs attention    - new orders (accept in one tap) and low-stock alerts
+//  3. Order pipeline     - how many orders are New / Preparing / Ready / On the way right now
+//  4. Recent orders      - colour-striped cards with an inline Accept for pending ones
+//  5. Shortcuts          - grouped by job (Sell, Grow, Operate) instead of one flat grid
+//
+// Every number comes from endpoints the app already used; each request fails on its own so one
+// slow call never blanks the whole page.
 
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -17,34 +18,18 @@ import '../../auth/data/auth_api.dart';
 import '../../../core/services/push_notification_service.dart';
 import '../../../core/services/notification_watcher_service.dart';
 import '../../../core/services/incoming_order_service.dart';
+import '../../../core/theme.dart';
 import '../../../core/widgets/shared_widgets.dart';
+import '../../orders/data/orders_api.dart';
+import 'dashboard_widgets.dart';
 
-// ── Numeric helpers ──────────────────────────────────────────────────────────
-double _safeDouble(dynamic v) {
-  if (v == null) return 0.0;
-  if (v is double) return v;
-  if (v is int) return v.toDouble();
-  return double.tryParse(v.toString()) ?? 0.0;
-}
-
-int _safeInt(dynamic v) {
-  if (v == null) return 0;
-  if (v is int) return v;
-  if (v is double) return v.toInt();
-  return int.tryParse(v.toString()) ?? 0;
-}
-
-// ── Greeting helper ──────────────────────────────────────────────────────────
 String _greeting() {
   final hour = DateTime.now().hour;
-  if (hour < 12) return 'Good Morning 👋';
-  if (hour < 17) return 'Good Afternoon ☀️';
-  return 'Good Evening 🌙';
+  if (hour < 12) return 'Good morning';
+  if (hour < 17) return 'Good afternoon';
+  return 'Good evening';
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-//  Screen
-// ─────────────────────────────────────────────────────────────────────────────
 class VendorDashboardScreen extends StatefulWidget {
   const VendorDashboardScreen({super.key});
   @override
@@ -52,64 +37,99 @@ class VendorDashboardScreen extends StatefulWidget {
 }
 
 class _VendorDashboardScreenState extends State<VendorDashboardScreen> {
-  Map<String, dynamic>? _stats;
-  List<dynamic> _recentOrders = [];
+  static const _periods = ['Today', '7 days', 'Month'];
+
+  Map<String, dynamic> _stats = {};
+  List<Map<String, dynamic>> _orders = []; // newest first, up to 100
+  int _lowStock = 0;
+  Map<String, dynamic>? _week; // /analytics/sales?period=week
+  Map<String, dynamic>? _month; // /analytics/sales?period=month
+  String _businessName = '';
   bool _loading = true;
+  bool _failed = false;
+  int _period = 0;
   int _navIndex = 0;
+  final Set<String> _accepting = {};
 
   @override
   void initState() {
     super.initState();
+    _loadProfileName();
     _load();
     _refreshUnreadCount();
   }
 
-  // Lightweight background fetch just to populate the badge — does not
-  // touch _loading/_stats, and fails silently (badge simply stays as-is).
+  Future<void> _loadProfileName() async {
+    final p = await LocalStorage.getVendorProfile();
+    if (p == null) return;
+    String pick(Map m) => (m['business_name'] ?? '').toString().trim();
+    var name = pick(p);
+    if (name.isEmpty) {
+      for (final k in ['roleData', 'profile', 'vendor', 'user']) {
+        final v = p[k];
+        if (v is Map && pick(v).isNotEmpty) {
+          name = pick(v);
+          break;
+        }
+      }
+    }
+    if (name.isNotEmpty && mounted) setState(() => _businessName = name);
+  }
+
+  // Lightweight background fetch just to populate the badge; fails silently.
   Future<void> _refreshUnreadCount() async {
     try {
-      final res = await ApiClient.dio.get('/vendors/notifications',
-          queryParameters: {'page': 1, 'limit': 100});
+      final res = await ApiClient.dio
+          .get('/vendors/notifications', queryParameters: {'page': 1, 'limit': 100});
       final data = res.data;
-      final List<dynamic> raw = data is Map
-          ? (data['notifications'] as List? ?? [])
-          : (data as List? ?? []);
-      final unread = raw.where((n) {
+      final List<dynamic> raw =
+          data is Map ? (data['notifications'] as List? ?? []) : (data as List? ?? []);
+      notificationUnreadCount.value = raw.where((n) {
         final v = n is Map ? n['is_read'] : null;
         return !(v == 1 || v == true);
       }).length;
-      notificationUnreadCount.value = unread;
+    } catch (_) {}
+  }
+
+  /// Runs a request; returns null instead of throwing so the others still land.
+  Future<T?> _try<T>(Future<T> Function() call) async {
+    try {
+      return await call();
     } catch (_) {
-      // Silent — badge just won't update until Notifications screen is opened.
+      return null;
     }
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
-    try {
-      final results = await Future.wait([
-        ApiClient.dio.get('/vendors/dashboard/stats'),
-        ApiClient.dio.get('/vendors/orders',
-            queryParameters: {'limit': '5', 'page': '1'}),
-      ]);
-      if (mounted) {
-        setState(() {
-          _stats = results[0].data is Map
-              ? Map<String, dynamic>.from(results[0].data)
-              : {};
-          _recentOrders =
-              results[1].data is List ? results[1].data as List : [];
-          _loading = false;
-        });
+    if (mounted) setState(() => _loading = _orders.isEmpty && _stats.isEmpty);
+    final r = await Future.wait<dynamic>([
+      _try(() => ApiClient.dio.get('/vendors/dashboard/stats')),
+      _try(() => ApiClient.dio.get('/vendors/orders', queryParameters: {'limit': '100', 'page': '1'})),
+      _try(() => ApiClient.dio.get('/vendors/low-stock')),
+      _try(() => ApiClient.dio.get('/vendors/analytics/sales', queryParameters: {'period': 'week'})),
+      _try(() => ApiClient.dio.get('/vendors/analytics/sales', queryParameters: {'period': 'month'})),
+    ]);
+    if (!mounted) return;
+    final stats = r[0]?.data;
+    final orders = r[1]?.data;
+    final low = r[2]?.data;
+    final week = r[3]?.data;
+    final month = r[4]?.data;
+    setState(() {
+      if (stats is Map) _stats = Map<String, dynamic>.from(stats);
+      if (orders is List) {
+        _orders = orders.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
       }
-    } catch (_) {
-      if (mounted) setState(() => _loading = false);
-    }
+      if (low is List) _lowStock = low.length;
+      if (week is Map) _week = Map<String, dynamic>.from(week);
+      if (month is Map) _month = Map<String, dynamic>.from(month);
+      _failed = r[0] == null && r[1] == null; // nothing loaded at all
+      _loading = false;
+    });
   }
 
   Future<void> _logout() async {
-    // Must run BEFORE clearAll() — needs the still-present auth token to
-    // authenticate the unregister request. Best-effort.
+    // Must run BEFORE clearAll(): needs the still-present auth token. Best-effort.
     await PushNotificationService.unregisterToken();
     try {
       await VendorAuthApi.logout();
@@ -120,13 +140,80 @@ class _VendorDashboardScreenState extends State<VendorDashboardScreen> {
     if (mounted) context.go('/login');
   }
 
-  String _formatNum(dynamic v) {
-    final n = _safeDouble(v);
-    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
-    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
-    return n.toStringAsFixed(0);
+  Future<void> _accept(Map<String, dynamic> order) async {
+    final id = (order['order_id'] ?? '').toString();
+    if (id.isEmpty || _accepting.contains(id)) return;
+    setState(() => _accepting.add(id));
+    try {
+      await OrdersApi.updateStatus(id, 'confirmed');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Order ${order['order_number'] ?? ''} accepted'),
+        behavior: SnackBarBehavior.floating,
+      ));
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyError(e)),
+          backgroundColor: AppColors.danger,
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _accepting.remove(id));
+    }
   }
 
+  // ── Derived numbers ────────────────────────────────────────────────────────
+  DateTime? _created(Map<String, dynamic> o) => DateTime.tryParse('${o['created_at']}')?.toLocal();
+
+  bool _sameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
+
+  List<Map<String, dynamic>> get _pending =>
+      _orders.where((o) => '${o['order_status']}'.toLowerCase() == 'pending').toList();
+
+  /// Delivered revenue per day for the last 7 days, oldest first.
+  List<double> get _last7 {
+    final today = DateTime.now();
+    final out = List<double>.filled(7, 0);
+    for (final o in _orders) {
+      if ('${o['order_status']}'.toLowerCase() != 'delivered') continue;
+      final d = _created(o);
+      if (d == null) continue;
+      final days = DateTime(today.year, today.month, today.day).difference(DateTime(d.year, d.month, d.day)).inDays;
+      if (days >= 0 && days < 7) out[6 - days] += dashNum(o['total_amount']);
+    }
+    return out;
+  }
+
+  ({double revenue, int orders, double? avg}) get _perf {
+    if (_period == 0) {
+      final now = DateTime.now();
+      var revenue = 0.0;
+      var delivered = 0;
+      var count = 0;
+      for (final o in _orders) {
+        final d = _created(o);
+        if (d == null || !_sameDay(d, now)) continue;
+        final s = '${o['order_status']}'.toLowerCase();
+        if (s == 'canceled' || s == 'cancelled') continue;
+        count++;
+        if (s == 'delivered') {
+          delivered++;
+          revenue += dashNum(o['total_amount']);
+        }
+      }
+      return (revenue: revenue, orders: count, avg: delivered > 0 ? revenue / delivered : null);
+    }
+    final src = _period == 1 ? _week : _month;
+    return (revenue: dashNum(src?['revenue']), orders: dashNum(src?['orderCount']).round(), avg: null);
+  }
+
+  int _count(Set<String> statuses) =>
+      _orders.where((o) => statuses.contains('${o['order_status']}'.toLowerCase())).length;
+
+  // ── UI ─────────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -138,176 +225,175 @@ class _VendorDashboardScreenState extends State<VendorDashboardScreen> {
         color: cs.primary,
         child: _loading
             ? const _DashboardSkeleton()
-            : ListView(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                children: [
-                  _HeroCard(onViewOrders: () => context.push('/orders')),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const _SectionLabel(label: 'Recent Orders'),
-                      TextButton(
-                        onPressed: () => context.push('/orders'),
-                        child: Text('View all',
-                            style: TextStyle(
-                                color: cs.primary,
-                                fontWeight: FontWeight.w600)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (_recentOrders.isEmpty)
-                    const AppEmpty(
-                      icon: Icons.receipt_long_outlined,
-                      message: 'No recent orders',
-                    )
-                  else
-                    ..._recentOrders.take(5).map((o) => _OrderCard(order: o)),
-                  const SizedBox(height: 28),
-                  const _SectionLabel(label: 'Overview'),
-                  const SizedBox(height: 12),
-                  GridView.count(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    crossAxisCount: 2,
-                    crossAxisSpacing: 12,
-                    mainAxisSpacing: 12,
-                    childAspectRatio: 1.25,
-                    children: [
-                      _KpiCard(
-                        icon: Icons.receipt_long_rounded,
-                        title: 'Total Orders',
-                        value: '${_safeInt(_stats?['totalOrders'])}',
-                        color: cs.primary,
-                        trend: 'All orders',
-                        trendUp: null,
-                      ),
-                      _KpiCard(
-                        icon: Icons.payments_rounded,
-                        title: 'Revenue',
-                        value: 'KES ${_formatNum(_stats?['revenue'])}',
-                        color: const Color(0xFF10B981),
-                        trend: 'Total sales',
-                        trendUp: null,
-                      ),
-                      _KpiCard(
-                        icon: Icons.pending_actions_rounded,
-                        title: 'Pending',
-                        value: '${_safeInt(_stats?['pendingOrders'])}',
-                        color: const Color(0xFFF59E0B),
-                        trend: 'Needs attention',
-                        trendUp: null,
-                      ),
-                      _KpiCard(
-                        icon: Icons.inventory_2_rounded,
-                        title: 'Products',
-                        value: '${_safeInt(_stats?['totalProducts'])}',
-                        color: const Color(0xFF8B5CF6),
-                        trend: 'Across all outlets',
-                        trendUp: null,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 28),
-                  const _SectionLabel(label: 'Quick Actions'),
-                  const SizedBox(height: 12),
-                  GridView.count(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    crossAxisCount: 4,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 0.85,
-                    children: [
-                        _QuickAction(
-                          icon: Icons.receipt_long_rounded,
-                          label: 'Orders',
-                          color: cs.primary,
-                          onTap: () => context.push('/orders'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.fastfood_rounded,
-                          label: 'Products',
-                          color: const Color(0xFF06B6D4),
-                          onTap: () => context.push('/products'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.inventory_2_rounded,
-                          label: 'Inventory',
-                          color: const Color(0xFF8B5CF6),
-                          onTap: () => context.push('/inventory'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.storefront_rounded,
-                          label: 'Outlets',
-                          color: const Color(0xFFF59E0B),
-                          onTap: () => context.push('/outlets'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.delivery_dining_rounded,
-                          label: 'Riders',
-                          color: const Color(0xFFEF4444),
-                          onTap: () => context.push('/riders'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.bar_chart_rounded,
-                          label: 'Analytics',
-                          color: const Color(0xFF10B981),
-                          onTap: () => context.push('/analytics'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.local_offer_rounded,
-                          label: 'Promos',
-                          color: const Color(0xFFEC4899),
-                          onTap: () => context.push('/promotions'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.payments_rounded,
-                          label: 'Transactions',
-                          color: const Color(0xFF14B8A6),
-                          onTap: () => context.push('/transactions'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.support_agent_rounded,
-                          label: 'Support',
-                          color: const Color(0xFF64748B),
-                          onTap: () => context.push('/support'),
-                        ),
-                        _QuickAction(
-                          icon: Icons.star_rounded,
-                          label: 'Reviews',
-                          color: const Color(0xFFFBBF24),
-                          onTap: () => context.push('/reviews'),
-                        ),
-                      ],
-                  ),
-                  const SizedBox(height: 32),
-                ],
-              ),
+            : _failed
+                ? _buildOffline()
+                : _buildContent(context, cs),
       ),
       bottomNavigationBar: _buildBottomNav(context),
     );
   }
 
+  Widget _buildOffline() => ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(32),
+        children: [
+          const SizedBox(height: 80),
+          const Icon(Icons.cloud_off_rounded, size: 56, color: AppColors.muted),
+          const SizedBox(height: 16),
+          const Text("Can't reach the server",
+              textAlign: TextAlign.center, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          const Text('Check your connection, then pull down to retry.',
+              textAlign: TextAlign.center, style: TextStyle(color: AppColors.muted)),
+          const SizedBox(height: 20),
+          Center(child: FilledButton.icon(onPressed: _load, icon: const Icon(Icons.refresh), label: const Text('Try again'))),
+        ],
+      );
+
+  Widget _buildContent(BuildContext context, ColorScheme cs) {
+    final perf = _perf;
+    final pending = _pending;
+    final pendingCount = (_stats['pendingOrders'] is num) ? (_stats['pendingOrders'] as num).toInt() : pending.length;
+    final oldestPending = pending.isEmpty ? null : pending.last; // list is newest-first
+    final recent = _orders.take(6).toList();
+
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      children: [
+        PerformanceCard(
+          periods: _periods,
+          selected: _period,
+          onSelect: (i) => setState(() => _period = i),
+          revenue: perf.revenue,
+          orders: perf.orders,
+          avgOrder: perf.avg,
+          last7Days: _last7,
+          loading: false,
+        ),
+
+        // 2. Needs attention
+        const DashSection(title: 'Needs your attention'),
+        if (pendingCount > 0)
+          AttentionCard(
+            icon: Icons.notifications_active_rounded,
+            color: AppColors.warning,
+            title: pendingCount == 1 ? '1 new order waiting' : '$pendingCount new orders waiting',
+            subtitle: oldestPending != null
+                ? 'Oldest: ${oldestPending['order_number'] ?? ''} - ${dashTimeAgo('${oldestPending['created_at']}')}'
+                : 'Customers are waiting for you to accept',
+            actionLabel: oldestPending != null ? 'Accept oldest' : 'Review',
+            busy: oldestPending != null && _accepting.contains('${oldestPending['order_id']}'),
+            onAction: () => oldestPending != null ? _accept(oldestPending) : context.push('/orders'),
+          ),
+        if (_lowStock > 0)
+          AttentionCard(
+            icon: Icons.inventory_2_rounded,
+            color: AppColors.danger,
+            title: _lowStock == 1 ? '1 product is low on stock' : '$_lowStock products are low on stock',
+            subtitle: 'Restock before customers see them as unavailable',
+            actionLabel: 'Restock',
+            onAction: () => context.push('/inventory'),
+          ),
+        if (pendingCount == 0 && _lowStock == 0) const AllClearCard(),
+
+        // 3. Pipeline
+        DashSection(title: 'Order pipeline', action: 'All orders', onAction: () => context.push('/orders')),
+        PipelineRow(
+          onTap: () => context.push('/orders'),
+          stages: [
+            PipelineStage('New', Icons.fiber_new_rounded, AppColors.warning, _count({'pending'})),
+            PipelineStage('Preparing', Icons.soup_kitchen_rounded, AppColors.violet, _count({'confirmed', 'preparing', 'processing'})),
+            PipelineStage('Ready', Icons.check_box_rounded, const Color(0xFF0D9488), _count({'ready'})),
+            PipelineStage('On the way', Icons.delivery_dining_rounded, const Color(0xFF4F46E5),
+                _count({'dispatched', 'in_transit', 'out_for_delivery'})),
+          ],
+        ),
+
+        // 4. Recent orders
+        DashSection(title: 'Recent orders', action: 'View all', onAction: () => context.push('/orders')),
+        if (recent.isEmpty)
+          const AppEmpty(icon: Icons.receipt_long_outlined, message: 'No orders yet. They will show up here.')
+        else
+          ...recent.map((o) {
+            final isPending = '${o['order_status']}'.toLowerCase() == 'pending';
+            final id = '${o['order_id']}';
+            return RecentOrderTile(
+              order: o,
+              onTap: () => context.push('/orders/$id'),
+              onAccept: isPending ? () => _accept(o) : null,
+              accepting: _accepting.contains(id),
+            );
+          }),
+
+        // 5. Business snapshot
+        const DashSection(title: 'Business snapshot'),
+        Row(children: [
+          Expanded(child: _statTile(cs, Icons.receipt_long_rounded, 'All orders', '${dashNum(_stats['totalOrders']).round()}', cs.primary)),
+          const SizedBox(width: 10),
+          Expanded(child: _statTile(cs, Icons.payments_rounded, 'Lifetime revenue', dashKes(dashNum(_stats['revenue'])), const Color(0xFF10B981))),
+          const SizedBox(width: 10),
+          Expanded(child: _statTile(cs, Icons.inventory_2_rounded, 'Products', '${dashNum(_stats['totalProducts']).round()}', const Color(0xFF8B5CF6))),
+        ]),
+
+        // 6. Shortcuts
+        const DashSection(title: 'Manage your business'),
+        ShortcutGroup(title: 'Sell', items: [
+          ShortcutItem(Icons.receipt_long_rounded, 'Orders', cs.primary, () => context.push('/orders')),
+          ShortcutItem(Icons.fastfood_rounded, 'Products', const Color(0xFF06B6D4), () => context.push('/products')),
+          ShortcutItem(Icons.inventory_2_rounded, 'Inventory', const Color(0xFF8B5CF6), () => context.push('/inventory')),
+          ShortcutItem(Icons.local_offer_rounded, 'Promos', const Color(0xFFEC4899), () => context.push('/promotions')),
+        ]),
+        ShortcutGroup(title: 'Grow', items: [
+          ShortcutItem(Icons.bar_chart_rounded, 'Analytics', const Color(0xFF10B981), () => context.push('/analytics')),
+          ShortcutItem(Icons.payments_rounded, 'Payments', const Color(0xFF14B8A6), () => context.push('/transactions')),
+          ShortcutItem(Icons.star_rounded, 'Reviews', const Color(0xFFFBBF24), () => context.push('/reviews')),
+        ]),
+        ShortcutGroup(title: 'Operate', items: [
+          ShortcutItem(Icons.storefront_rounded, 'Outlets', const Color(0xFFF59E0B), () => context.push('/outlets')),
+          ShortcutItem(Icons.delivery_dining_rounded, 'Riders', const Color(0xFFEF4444), () => context.push('/riders')),
+          ShortcutItem(Icons.support_agent_rounded, 'Support', const Color(0xFF64748B), () => context.push('/support')),
+        ]),
+      ],
+    );
+  }
+
+  Widget _statTile(ColorScheme cs, IconData icon, String label, String value, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(icon, size: 18, color: color),
+        const SizedBox(height: 8),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(value, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: color)),
+        ),
+        const SizedBox(height: 2),
+        Text(label, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: cs.onSurface.withValues(alpha: 0.55))),
+      ]),
+    );
+  }
+
   PreferredSizeWidget _buildAppBar(BuildContext context, ColorScheme cs) {
+    final initial = _businessName.isNotEmpty ? _businessName[0].toUpperCase() : 'V';
     return AppBar(
       titleSpacing: 16,
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Text(_greeting(),
+              style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.6), fontWeight: FontWeight.w500)),
           Text(
-            _greeting(),
-            style: TextStyle(
-              fontSize: 12,
-              color: cs.onSurface.withValues(alpha: 0.6),
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const Text(
-            'Vendor Dashboard',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+            _businessName.isNotEmpty ? _businessName : 'Your business',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
           ),
         ],
       ),
@@ -316,38 +402,22 @@ class _VendorDashboardScreenState extends State<VendorDashboardScreen> {
           valueListenable: notificationUnreadCount,
           builder: (_, count, __) => IconButton(
             icon: count > 0
-                ? Badge(
-                    label: Text(count > 99 ? '99+' : '$count'),
-                    child: const Icon(Icons.notifications_outlined),
-                  )
+                ? Badge(label: Text(count > 99 ? '99+' : '$count'), child: const Icon(Icons.notifications_outlined))
                 : const Icon(Icons.notifications_outlined),
             onPressed: () => context.push('/notifications'),
             tooltip: 'Notifications',
           ),
         ),
-        IconButton(
-          icon: const Icon(Icons.settings_outlined),
-          onPressed: () => context.push('/settings'),
-          tooltip: 'Settings',
-        ),
         PopupMenuButton(
-          icon: const CircleAvatar(
+          icon: CircleAvatar(
             radius: 16,
-            backgroundColor: Color(0xFF10B981),
-            child: Text('V',
-                style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold)),
+            backgroundColor: const Color(0xFF10B981),
+            child: Text(initial, style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
           ),
           itemBuilder: (_) => [
             PopupMenuItem(
               onTap: () => context.push('/settings'),
-              child: const Row(children: [
-                Icon(Icons.person_outline, size: 18),
-                SizedBox(width: 12),
-                Text('Profile'),
-              ]),
+              child: const Row(children: [Icon(Icons.settings_outlined, size: 18), SizedBox(width: 12), Text('Settings')]),
             ),
             PopupMenuItem(
               onTap: _logout,
@@ -382,421 +452,17 @@ class _VendorDashboardScreenState extends State<VendorDashboardScreen> {
         }
       },
       destinations: const [
-        NavigationDestination(
-          icon: Icon(Icons.dashboard_outlined),
-          selectedIcon: Icon(Icons.dashboard_rounded),
-          label: 'Home',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.receipt_long_outlined),
-          selectedIcon: Icon(Icons.receipt_long_rounded),
-          label: 'Orders',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.inventory_2_outlined),
-          selectedIcon: Icon(Icons.inventory_2_rounded),
-          label: 'Products',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.bar_chart_outlined),
-          selectedIcon: Icon(Icons.bar_chart_rounded),
-          label: 'Analytics',
-        ),
+        NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard_rounded), label: 'Home'),
+        NavigationDestination(icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long_rounded), label: 'Orders'),
+        NavigationDestination(icon: Icon(Icons.inventory_2_outlined), selectedIcon: Icon(Icons.inventory_2_rounded), label: 'Products'),
+        NavigationDestination(icon: Icon(Icons.bar_chart_outlined), selectedIcon: Icon(Icons.bar_chart_rounded), label: 'Analytics'),
       ],
     );
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Hero card
-// ─────────────────────────────────────────────────────────────────────────────
-class _HeroCard extends StatelessWidget {
-  final VoidCallback onViewOrders;
-  const _HeroCard({required this.onViewOrders});
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(24),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [cs.primary, cs.primary.withValues(alpha: 0.75)],
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: cs.primary.withValues(alpha: 0.35),
-            blurRadius: 24,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Stack(
-        children: [
-          Positioned(
-            right: -20,
-            top: -20,
-            child: Container(
-              width: 120,
-              height: 120,
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                shape: BoxShape.circle,
-              ),
-            ),
-          ),
-          Positioned(
-            right: 20,
-            bottom: -30,
-            child: Container(
-              width: 80,
-              height: 80,
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.06),
-                shape: BoxShape.circle,
-              ),
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: const Text(
-                  '🚀 Business Overview',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              const Text(
-                'Manage Your\nBusiness',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 26,
-                  fontWeight: FontWeight.w800,
-                  height: 1.2,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Track orders, revenue & inventory\nin real time.',
-                style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.8), fontSize: 13),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: onViewOrders,
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  foregroundColor: cs.primary,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                icon: const Icon(Icons.receipt_long_rounded, size: 18),
-                label: const Text('View Orders',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  KPI Card
-// ─────────────────────────────────────────────────────────────────────────────
-class _KpiCard extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String value;
-  final Color color;
-  final String trend;
-  final bool? trendUp;
-
-  const _KpiCard({
-    required this.icon,
-    required this.title,
-    required this.value,
-    required this.color,
-    required this.trend,
-    required this.trendUp,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isDark ? color.withValues(alpha: 0.12) : color.withValues(alpha: 0.06);
-    final border = color.withValues(alpha: 0.18);
-
-    Color trendColor;
-    IconData trendIcon;
-    if (trendUp == true) {
-      trendColor = const Color(0xFF10B981);
-      trendIcon = Icons.trending_up_rounded;
-    } else if (trendUp == false) {
-      trendColor = const Color(0xFFEF4444);
-      trendIcon = Icons.trending_down_rounded;
-    } else {
-      trendColor = color.withValues(alpha: 0.7);
-      trendIcon = Icons.info_outline_rounded;
-    }
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: border, width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(icon, color: color, size: 20),
-              ),
-              Icon(trendIcon, color: trendColor, size: 16),
-            ],
-          ),
-          const Spacer(),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.w800,
-              color: color,
-              letterSpacing: -0.5,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: color.withValues(alpha: 0.8),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-            decoration: BoxDecoration(
-              color: trendColor.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text(
-              trend,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: trendColor,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  Quick Action
-// ─────────────────────────────────────────────────────────────────────────────
-class _QuickAction extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-  final VoidCallback onTap;
-
-  const _QuickAction({
-    required this.icon,
-    required this.label,
-    required this.color,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(16),
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: color.withValues(alpha: 0.2), width: 1.5),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(icon, color: color, size: 20),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: color.withValues(alpha: 0.9),
-                  ),
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  Order Card
-// ─────────────────────────────────────────────────────────────────────────────
-class _OrderCard extends StatelessWidget {
-  final dynamic order;
-  const _OrderCard({required this.order});
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final status = order['order_status']?.toString() ?? 'pending';
-    final amount = _safeDouble(order['total_amount']);
-    final orderNum = order['order_number']?.toString() ?? '#—';
-    final date = order['created_at']?.toString() ?? '';
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: InkWell(
-        onTap: () => context.push('/orders/${order['order_id']}'),
-        borderRadius: BorderRadius.circular(16),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: cs.primary.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(Icons.receipt_long_rounded,
-                    color: cs.primary, size: 22),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(orderNum,
-                        style: const TextStyle(
-                            fontWeight: FontWeight.w700, fontSize: 15)),
-                    if (date.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        _formatDate(date),
-                        style: TextStyle(
-                            fontSize: 12, color: cs.onSurface.withValues(alpha: 0.5)),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    'KES ${amount.toStringAsFixed(0)}',
-                    style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: cs.primary),
-                  ),
-                  const SizedBox(height: 4),
-                  StatusBadge(status: status),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _formatDate(String raw) {
-    try {
-      final dt = DateTime.parse(raw).toLocal();
-      final now = DateTime.now();
-      final diff = now.difference(dt);
-      if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
-      if (diff.inHours < 24) return '${diff.inHours}h ago';
-      return '${dt.day}/${dt.month}/${dt.year}';
-    } catch (_) {
-      return raw;
-    }
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  Section Label
-// ─────────────────────────────────────────────────────────────────────────────
-class _SectionLabel extends StatelessWidget {
-  final String label;
-  const _SectionLabel({required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      label,
-      style: TextStyle(
-        fontSize: 16,
-        fontWeight: FontWeight.w800,
-        color: Theme.of(context).colorScheme.onSurface,
-        letterSpacing: -0.3,
-      ),
-    );
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  Skeleton Loader
+//  Skeleton loader
 // ─────────────────────────────────────────────────────────────────────────────
 class _DashboardSkeleton extends StatefulWidget {
   const _DashboardSkeleton();
@@ -805,21 +471,15 @@ class _DashboardSkeleton extends StatefulWidget {
   State<_DashboardSkeleton> createState() => _DashboardSkeletonState();
 }
 
-class _DashboardSkeletonState extends State<_DashboardSkeleton>
-    with SingleTickerProviderStateMixin {
+class _DashboardSkeletonState extends State<_DashboardSkeleton> with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
   late final Animation<double> _anim;
 
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1200),
-    )..repeat(reverse: true);
-    _anim = Tween<double>(begin: 0.3, end: 0.85).animate(
-      CurvedAnimation(parent: _ctrl, curve: Curves.easeInOut),
-    );
+    _ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 1200))..repeat(reverse: true);
+    _anim = Tween<double>(begin: 0.3, end: 0.85).animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeInOut));
   }
 
   @override
@@ -833,53 +493,29 @@ class _DashboardSkeletonState extends State<_DashboardSkeleton>
     return AnimatedBuilder(
       animation: _anim,
       builder: (_, __) => ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
-          _shimmer(context, height: 180, radius: 24),
-          const SizedBox(height: 24),
-          _shimmer(context, width: 120, height: 18, radius: 8),
-          const SizedBox(height: 12),
-          GridView.count(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            crossAxisCount: 2,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: 1.25,
-            children: List.generate(4, (_) => _shimmer(context, radius: 20)),
-          ),
-          const SizedBox(height: 24),
-          _shimmer(context, width: 120, height: 18, radius: 8),
-          const SizedBox(height: 12),
-          Row(
-            children: List.generate(
-              5,
-              (i) => Container(
-                margin: const EdgeInsets.only(right: 10),
-                child: _shimmer(context, width: 76, height: 90, radius: 16),
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          _shimmer(context, width: 120, height: 18, radius: 8),
-          const SizedBox(height: 12),
-          ...List.generate(3, (_) => _shimmer(context, height: 72, radius: 16)),
+          _block(context, height: 240, radius: 26),
+          const SizedBox(height: 18),
+          _block(context, width: 160, height: 18, radius: 8),
+          _block(context, height: 70, radius: 18),
+          const SizedBox(height: 18),
+          Row(children: List.generate(4, (i) => Expanded(child: Padding(padding: EdgeInsets.only(right: i < 3 ? 8 : 0), child: _block(context, height: 84, radius: 16))))),
+          const SizedBox(height: 18),
+          ...List.generate(3, (_) => _block(context, height: 92, radius: 18)),
         ],
       ),
     );
   }
 
-  Widget _shimmer(BuildContext context,
-      {double? width, double height = 100, double radius = 12}) {
+  Widget _block(BuildContext context, {double? width, double height = 100, double radius = 12}) {
     final base = Theme.of(context).colorScheme.onSurface;
     return Container(
       width: width,
       height: height,
       margin: const EdgeInsets.only(bottom: 8),
-      decoration: BoxDecoration(
-        color: base.withValues(alpha: _anim.value * 0.12),
-        borderRadius: BorderRadius.circular(radius),
-      ),
+      decoration: BoxDecoration(color: base.withValues(alpha: _anim.value * 0.12), borderRadius: BorderRadius.circular(radius)),
     );
   }
 }
