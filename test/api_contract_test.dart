@@ -8,25 +8,25 @@ void main() {
 
   test('vendor order list and detail use the vendor-scoped routes', () {
     expect(orders, contains("'/vendors/orders'"));
-    expect(orders, contains("'/vendors/orders/$id'"));
+    expect(orders, contains(r"'/vendors/orders/$id'"));
   });
 
   test('vendor order status uses PUT and includes the supplied status', () {
-    expect(orders, contains("'/vendors/orders/$orderId/status'"));
+    expect(orders, contains(r"'/vendors/orders/$orderId/status'"));
     expect(orders, contains("await ApiClient.dio.put("));
     expect(orders, contains("'status': status"));
   });
 
   test('manual rider assignment uses the core order assignment endpoint', () {
-    expect(orders, contains("'/orders/$orderId/assign-rider'"));
+    expect(orders, contains(r"'/orders/$orderId/assign-rider'"));
     expect(orders, contains("'rider_id': riderId"));
   });
 
   test('inventory read, adjust and movement endpoints remain consistent', () {
     expect(inventory, contains("'/vendors/inventory'"));
     expect(inventory, contains("'/vendors/inventory/summary'"));
-    expect(inventory, contains("'/vendors/inventory/$inventoryId/adjust'"));
-    expect(inventory, contains("'/vendors/inventory/$inventoryId/movements'"));
+    expect(inventory, contains(r"'/vendors/inventory/$inventoryId/adjust'"));
+    expect(inventory, contains(r"'/vendors/inventory/$inventoryId/movements'"));
     expect(inventory, contains("'/vendors/inventory/bulk-adjust'"));
   });
 
